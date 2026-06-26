@@ -1,0 +1,326 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+
+# ── Model cost catalog ─────────────────────────────────────────────────────────
+# agentgateway calculates per-request cost using these rates (USD per 1M tokens)
+# and writes input_cost / output_cost / total_cost to every OTEL span.
+# Rates are provider-keyed: "openai", "azure", "gcp.gemini".
+# Note: cost-based rate limiting is not native — token budgets (localRateLimit)
+# are the enforcement mechanism; this catalog provides visibility only.
+config:
+  modelCatalog:
+    - inline:
+        providers:
+          openai:
+            models:
+              gpt-4o-mini:
+                rates:
+                  input: "0.15"
+                  output: "0.60"
+              gpt-4o:
+                rates:
+                  input: "2.50"
+                  output: "10.00"
+          azure:
+            models:
+              gpt-4o:
+                rates:
+                  input: "2.50"
+                  output: "10.00"
+          gcp.gemini:
+            models:
+              gemini-2.5-flash:
+                rates:
+                  input: "0.15"
+                  output: "0.60"
+
+# ── Tracing — all traffic exported to OTEL Collector ──────────────────────────
+frontendPolicies:
+  tracing:
+    host: otel-collector:4317
+    randomSampling: true
+    # Custom span attributes for per-user / per-org / per-tenant cost breakdown.
+    # These appear on every LLM span in Jaeger and MLflow.
+    attributes:
+      # JWT-authenticated: jwt.sub is the user identity
+      # Tenant key requests: x-tenant-id header identifies the tenant
+      user: 'coalesce(jwt.sub, request.headers["x-tenant-id"], "")'
+      # Tenant routing header passed by client alongside their API key
+      tenant_id: 'coalesce(request.headers["x-tenant-id"], "")'
+      # Compliance/partner routing header
+      org_id: 'coalesce(request.headers["x-org-id"], "")'
+
+binds:
+  # ── LLM Gateway (port 8080) ────────────────────────────────────────────────
+  # Routing priority (top → bottom):
+  #   1. EU orgs        → Azure OpenAI  (compliance: data residency)
+  #   2. partner-a      → Gemini        (vendor model routing)
+  #   3. partner-b      → OpenAI GPT-4o (vendor model routing)
+  #   4. Default        → OpenAI GPT-4o-mini + JWT auth + token rate limit
+  - port: 8080
+    listeners:
+      - name: llm-gateway
+        routes:
+
+          # ── Compliance routing: EU orgs → Azure OpenAI ──────────────────
+          - matches:
+              - headers:
+                  - name: x-org-id
+                    value: {regex: "^eu-.*"}
+            backends:
+              - ai:
+                  name: azure-eu
+                  provider:
+                    azure:
+                      resourceName: $AZURE_OPENAI_RESOURCE_NAME
+                      resourceType: openAI
+                      model: gpt-4o
+                      apiVersion: "2025-04-01-preview"
+                  policies:
+                    backendAuth:
+                      key: $AZURE_OPENAI_API_KEY
+            policies:
+              ai:
+                routes:
+                  /v1/chat/completions: completions
+
+          # ── Vendor model routing: partner-a → Gemini 2.5 Flash ─────────
+          - matches:
+              - headers:
+                  - name: x-org-id
+                    value: {exact: "partner-a"}
+            backends:
+              - ai:
+                  name: gemini-partner-a
+                  provider:
+                    gemini:
+                      model: gemini-2.5-flash
+                  policies:
+                    backendAuth:
+                      key: $GEMINI_API_KEY
+            policies:
+              ai:
+                routes:
+                  /v1/chat/completions: completions
+
+          # ── Vendor model routing: partner-b → OpenAI GPT-4o ────────────
+          - matches:
+              - headers:
+                  - name: x-org-id
+                    value: {exact: "partner-b"}
+            backends:
+              - ai:
+                  name: openai-partner-b
+                  provider:
+                    openAI:
+                      model: gpt-4o
+                  policies:
+                    backendAuth:
+                      key: $OPENAI_API_KEY
+            policies:
+              ai:
+                routes:
+                  /v1/chat/completions: completions
+                  /v1/responses: responses
+
+          # ── Tenant A — platform-issued key, two vendor keys (OpenAI + Azure) ──
+          # Demonstrates: one tenant can hold multiple vendor API keys.
+          # Client sends:  x-tenant-id: tenant-a  +  Authorization: Bearer <TENANT_A_API_KEY>
+          # Gateway validates the inbound key and injects the correct vendor key per backend.
+          - matches:
+              - headers:
+                  - name: x-tenant-id
+                    value: {exact: "tenant-a"}
+            backends:
+              # Vendor key 1 — OpenAI (default model)
+              - ai:
+                  name: tenant-a-openai
+                  provider:
+                    openAI:
+                      model: gpt-4o-mini
+                  policies:
+                    backendAuth:
+                      key: $TENANT_A_OPENAI_KEY
+              # Vendor key 2 — Azure OpenAI (second vendor key assigned to tenant-a)
+              - ai:
+                  name: tenant-a-azure
+                  provider:
+                    azure:
+                      resourceName: $AZURE_OPENAI_RESOURCE_NAME
+                      resourceType: openAI
+                      model: gpt-4o
+                      apiVersion: "2025-04-01-preview"
+                  policies:
+                    backendAuth:
+                      key: $TENANT_A_AZURE_KEY
+            policies:
+              apiKey:
+                mode: strict
+                keys:
+                  - key: $TENANT_A_API_KEY
+              localRateLimit:
+                - maxTokens: 100000
+                  tokensPerFill: 100000
+                  fillInterval: "1h"
+                  type: tokens
+              ai:
+                routes:
+                  /v1/chat/completions: completions
+                  /v1/responses: responses
+
+          # ── Tenant B — platform-issued key, one vendor key (OpenAI) ────────
+          # Client sends:  x-tenant-id: tenant-b  +  Authorization: Bearer <TENANT_B_API_KEY>
+          - matches:
+              - headers:
+                  - name: x-tenant-id
+                    value: {exact: "tenant-b"}
+            backends:
+              - ai:
+                  name: tenant-b-openai
+                  provider:
+                    openAI:
+                      model: gpt-4o-mini
+                  policies:
+                    backendAuth:
+                      key: $TENANT_B_OPENAI_KEY
+            policies:
+              apiKey:
+                mode: strict
+                keys:
+                  - key: $TENANT_B_API_KEY
+              localRateLimit:
+                - maxTokens: 50000
+                  tokensPerFill: 50000
+                  fillInterval: "1h"
+                  type: tokens
+              ai:
+                routes:
+                  /v1/chat/completions: completions
+                  /v1/responses: responses
+
+          # ── Default route: internal/platform traffic, JWT only ───────────
+          - backends:
+              - ai:
+                  name: openai-default
+                  provider:
+                    openAI: {}
+                  policies:
+                    backendAuth:
+                      key: $OPENAI_API_KEY
+            policies:
+              jwtAuth:
+                mode: strict
+                issuer: http://jwt-mock:4456
+                audiences: [agentgateway]
+                jwks:
+                  url: http://jwt-mock:4456/.well-known/jwks.json
+              localRateLimit:
+                - maxTokens: 100000
+                  tokensPerFill: 100000
+                  fillInterval: "1h"
+                  type: tokens
+              ai:
+                routes:
+                  /v1/chat/completions: completions
+                  /v1/responses: responses
+
+  # ── MCP Gateway (port 3000) ────────────────────────────────────────────────
+  # Multiplexes multiple MCP servers behind a single SSE endpoint.
+  - port: 3000
+    listeners:
+      - name: mcp-gateway
+        routes:
+          - backends:
+              - mcp:
+                  targets:
+                    - name: everything
+                      stdio:
+                        cmd: npx
+                        args: ["-y", "@modelcontextprotocol/server-everything"]
+                    - name: custom-tools
+                      stdio:
+                        cmd: node
+                        args: ["/tools/index.js"]
+            policies:
+              cors:
+                allowOrigins:
+                  - "*"
+                allowHeaders:
+                  - mcp-protocol-version
+                  - content-type
+                  - cache-control
+                  - mcp-session-id
+                exposeHeaders:
+                  - Mcp-Session-Id
+
+  # ── A2A Gateway (port 9000) ────────────────────────────────────────────────
+  # Proxies to agent-b; rewrites /.well-known/agent.json URLs through itself.
+  - port: 9000
+    listeners:
+      - name: a2a-gateway
+        routes:
+          - backends:
+              - host: agent-b:9999
+            policies:
+              cors:
+                allowOrigins:
+                  - "*"
+                allowHeaders:
+                  - content-type
+                  - cache-control
+              a2a: {}
+
+  # ── ElevenLabs Proxy (port 8090) ───────────────────────────────────────────
+  # Generic HTTP→HTTPS proxy with per-tenant key isolation.
+  # Client sends: x-tenant-id: <tenant> + Authorization: Bearer <TENANT_EL_API_KEY>
+  # Gateway validates the inbound key and injects the tenant's xi-api-key toward ElevenLabs.
+  # Default (no tenant header): uses platform-level ELEVENLABS_API_KEY.
+  - port: 8090
+    listeners:
+      - name: elevenlabs-proxy
+        routes:
+
+          # Tenant A — platform key auth, inject tenant-a's ElevenLabs key
+          - matches:
+              - headers:
+                  - name: x-tenant-id
+                    value: {exact: "tenant-a"}
+            backends:
+              - host: api.elevenlabs.io:443
+                policies:
+                  backendTLS: {}
+            policies:
+              apiKey:
+                mode: strict
+                keys:
+                  - key: $TENANT_A_EL_API_KEY
+              requestHeaderModifier:
+                set:
+                  xi-api-key: $TENANT_A_EL_XI_KEY
+
+          # Tenant B — platform key auth, inject tenant-b's ElevenLabs key
+          - matches:
+              - headers:
+                  - name: x-tenant-id
+                    value: {exact: "tenant-b"}
+            backends:
+              - host: api.elevenlabs.io:443
+                policies:
+                  backendTLS: {}
+            policies:
+              apiKey:
+                mode: strict
+                keys:
+                  - key: $TENANT_B_EL_API_KEY
+              requestHeaderModifier:
+                set:
+                  xi-api-key: $TENANT_B_EL_XI_KEY
+
+          # Default — platform-level key, no tenant isolation
+          - backends:
+              - host: api.elevenlabs.io:443
+                policies:
+                  backendTLS: {}
+            policies:
+              requestHeaderModifier:
+                set:
+                  xi-api-key: $ELEVENLABS_API_KEY

@@ -1,0 +1,54 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  # Always-on: Jaeger (local trace UI)
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+  # Always-on: file export for MLflow bridge
+  file/mlflow:
+    path: /var/otel/traces.json
+    rotation:
+      max_megabytes: 50
+      max_backups: 3
+
+  debug:
+    verbosity: normal
+
+  # Optional: Braintrust — enable by setting BRAINTRUST_API_KEY
+  # otlphttp/braintrust:
+  #   endpoint: https://api.braintrust.dev/otel
+  #   headers:
+  #     Authorization: "Bearer ${BRAINTRUST_API_KEY}"
+
+  # Optional: Datadog — enable by setting DD_API_KEY
+  # datadog:
+  #   api:
+  #     key: ${DD_API_KEY}
+  #     site: ${DD_SITE}
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp/jaeger, file/mlflow, debug]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]

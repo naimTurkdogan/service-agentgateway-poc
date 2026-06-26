@@ -1,0 +1,71 @@
+services:
+
+  # Jaeger — distributed trace UI
+  # http://localhost:16686
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    ports:
+      - "16686:16686"   # UI
+    networks:
+      - poc
+    restart: unless-stopped
+
+  # OTEL Collector — receives traces from agentgateway, fans out to Jaeger + file
+  # Joined to the main POC network so agentgateway can reach otel-collector:4317
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.146.0
+    user: "0"
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol-contrib/config.yaml
+      - otel-traces:/var/otel
+    ports:
+      - "4317:4317"   # OTLP gRPC (agentgateway → collector)
+      - "4318:4318"   # OTLP HTTP
+    depends_on:
+      - jaeger
+    networks:
+      - poc
+    restart: unless-stopped
+
+  # MLflow tracking server
+  # http://localhost:5001
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:latest
+    command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:///mlflow.db
+    ports:
+      - "5001:5000"
+    volumes:
+      - mlflow-data:/mlflow
+    working_dir: /mlflow
+    networks:
+      - poc
+    restart: unless-stopped
+
+  # MLflow bridge — polls OTEL file export and pushes to MLflow REST API
+  mlflow-bridge:
+    build:
+      context: ..
+      dockerfile: scripts/otel-to-mlflow/Dockerfile
+    environment:
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - OTEL_TRACES_FILE=/var/otel/traces.json
+      - POLL_INTERVAL_MS=5000
+    volumes:
+      - otel-traces:/var/otel
+    depends_on:
+      - mlflow
+      - otel-collector
+    networks:
+      - poc
+    restart: unless-stopped
+
+volumes:
+  otel-traces:
+  mlflow-data:
+
+networks:
+  poc:
+    name: service-agentgateway-poc_default
+    external: true

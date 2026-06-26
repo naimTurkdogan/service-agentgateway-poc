@@ -1,0 +1,94 @@
+services:
+
+  # JWT Mock — local RSA token issuer (no external IdP needed)
+  # POST http://localhost:4456/token  → mint a JWT with org_id claim
+  # GET  http://localhost:4456/.well-known/jwks.json  → JWKS for agentgateway
+  jwt-mock:
+    build:
+      context: ./scripts/jwt-mock
+      dockerfile: Dockerfile
+    ports:
+      - "4456:4456"
+    environment:
+      - ISSUER=http://jwt-mock:4456
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4456/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # agentgateway — single binary: LLM + MCP + A2A + ElevenLabs proxy
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    ports:
+      - "8080:8080"   # LLM Gateway  (compliance + model routing)
+      - "3000:3000"   # MCP Gateway
+      - "9000:9000"   # A2A Gateway
+      - "8090:8090"   # ElevenLabs proxy
+      - "15001:15001" # Admin UI (socat relay — agentgateway binds admin to loopback)
+    volumes:
+      # Mount config.yaml so route/policy edits hot-reload without rebuild.
+      # Env var changes still need: docker-compose up -d gateway (no --build).
+      - ./gateway/config.yaml:/config.yaml
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - AZURE_OPENAI_RESOURCE_NAME=${AZURE_OPENAI_RESOURCE_NAME:-}
+      - AZURE_OPENAI_API_KEY=${AZURE_OPENAI_API_KEY:-}
+      # Tenant A — platform-issued key + two vendor keys
+      - TENANT_A_API_KEY=${TENANT_A_API_KEY:-ten-a-secret-key}
+      - TENANT_A_OPENAI_KEY=${TENANT_A_OPENAI_KEY:-${OPENAI_API_KEY}}
+      - TENANT_A_AZURE_KEY=${TENANT_A_AZURE_KEY:-${AZURE_OPENAI_API_KEY:-}}
+      # Tenant B — platform-issued key + one vendor key
+      - TENANT_B_API_KEY=${TENANT_B_API_KEY:-ten-b-secret-key}
+      - TENANT_B_OPENAI_KEY=${TENANT_B_OPENAI_KEY:-${OPENAI_API_KEY}}
+      - ELEVENLABS_API_KEY=${ELEVENLABS_API_KEY:-}
+      # Tenant A — ElevenLabs isolation
+      - TENANT_A_EL_API_KEY=${TENANT_A_EL_API_KEY:-ten-a-el-secret-key}
+      - TENANT_A_EL_XI_KEY=${TENANT_A_EL_XI_KEY:-${ELEVENLABS_API_KEY:-}}
+      # Tenant B — ElevenLabs isolation
+      - TENANT_B_EL_API_KEY=${TENANT_B_EL_API_KEY:-ten-b-el-secret-key}
+      - TENANT_B_EL_XI_KEY=${TENANT_B_EL_XI_KEY:-${ELEVENLABS_API_KEY:-}}
+    depends_on:
+      agent-b:
+        condition: service_healthy
+      jwt-mock:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Agent A — orchestrator: uses LLM + MCP tools + calls Agent B via A2A
+  # POST http://localhost:4000/query  { "query": "..." }
+  agent-a:
+    build:
+      context: ./agents/agent-a
+      dockerfile: Dockerfile
+    ports:
+      - "4000:4000"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - GATEWAY_LLM_URL=http://gateway:8080
+      - GATEWAY_MCP_URL=http://gateway:3000
+      - GATEWAY_A2A_URL=http://gateway:9000
+    depends_on:
+      gateway:
+        condition: service_started
+    restart: unless-stopped
+
+  # Agent B — A2A specialist (Google A2A protocol)
+  agent-b:
+    build:
+      context: ./agents/agent-b
+      dockerfile: Dockerfile
+    expose:
+      - "9999"
+    environment:
+      - HOST=agent-b
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9999/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
